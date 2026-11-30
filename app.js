@@ -695,6 +695,22 @@ function saveLook() {
   storeLooks(looks);
 }
 
+// Downloads every saved look as one JSON file. geeq loads this format and
+// applies the looks live while browsing; it reads only `format`, `version`
+// and each look's `name` and `state`.
+function exportLooks() {
+  const looks = loadLooks();
+  if (!looks.length) { status('No saved looks to export', 3000); return; }
+  const blob = new Blob([JSON.stringify({ format: 'snaplite-looks', version: 1, looks }, null, 2)],
+                        { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'snaplite-looks.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  status(`Exported ${looks.length} look${looks.length === 1 ? '' : 's'}`, 3000);
+}
+
 // ---------- open / export ----------
 
 // source: anything drawImage accepts that has width/height (ImageBitmap, canvas).
@@ -792,6 +808,7 @@ function init() {
   $('reset').addEventListener('click', () => { applyState(E.defaults()); commit(); });
   $('export').addEventListener('click', exportImage);
   $('look-save').addEventListener('click', saveLook);
+  $('looks-export').addEventListener('click', exportLooks);
   $('look-name').addEventListener('keydown', e => { if (e.key === 'Enter') saveLook(); });
 
   const format = $('format'), quality = $('quality');
