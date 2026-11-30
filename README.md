@@ -33,6 +33,8 @@ clicking Open, or pressing Ctrl+O. Opening a new image resets all edits.
 - **Looks**: save the current edit under a name and apply it to other images.
   Looks hold every setting except crop and rotation, and live in the browser's
   `localStorage`, so they are tied to this browser profile and this file path.
+  Export looks downloads them all as `snaplite-looks.json`, which geeq can load
+  to preview them live on a folder of photos.
 - **Export**: JPEG, PNG or WebP at the full resolution of the crop, saved to the
   browser's download folder as `<name>-edit.<ext>`.
 
