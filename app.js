@@ -851,7 +851,31 @@ function init() {
 
   new ResizeObserver(fit).observe(stage);
 
-  if (new URLSearchParams(location.search).has('demo')) setSource(demoImage(), 'demo.png');
+  const params = new URLSearchParams(location.search);
+  if (params.has('demo')) setSource(demoImage(), 'demo.png');
+  else if (params.has('open')) openFromScript(params.get('open'));
+}
+
+// index.html?open=<script url> opens the image held in that script, which
+// sets window.snapliteOpen = {name, data: "data:image/...;base64,..."}.
+// geeq writes such a script to hand over a file: a file:// page cannot
+// fetch another local file, but it can load one as a script, and an image
+// from a data URL does not taint the canvas, so export still works.
+function openFromScript(src) {
+  const s = document.createElement('script');
+  s.src = src;
+  s.onload = async () => {
+    const o = window.snapliteOpen;
+    if (!o || !o.data) return status('Nothing to open in ' + src, 6000);
+    try {
+      const blob = await (await fetch(o.data)).blob();
+      await openFile(new File([blob], o.name || 'image'));
+    } catch (err) {
+      status(`Could not open ${o.name || src}: ${err.message}`, 6000);
+    }
+  };
+  s.onerror = () => status('Could not load ' + src, 6000);
+  document.head.appendChild(s);
 }
 
 init();

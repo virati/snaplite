@@ -8,13 +8,16 @@ no dependencies, no build step and no server: open `index.html` in a browser.
 ```sh
 firefox /home/virati/mob/projects/tools/snaplite/index.html
 firefox "/home/virati/mob/projects/tools/snaplite/index.html?demo"   # loads a synthetic test image
+firefox "/home/virati/xcloud/projects/tools/snaplite/index.html?open=file:///tmp/x.js"  # opens the image in x.js
 ```
 
 ## Use
 
 <!-- ai-generated -->
 Open an image by dropping it on the window, pasting from the clipboard,
-clicking Open, or pressing Ctrl+O. Opening a new image resets all edits.
+clicking Open, or pressing Ctrl+O. geeq's radial menu (🎨 Snaplite) opens its selected picture
+here through `?open=<script>`, where the script sets
+`window.snapliteOpen = {name, data: "data:image/...;base64,..."}`. Opening a new image resets all edits.
 
 - **Crop & rotate**: quarter turns, horizontal flip, straighten (the frame
   shrinks to hide the tilted corners), and a crop box with optional fixed
