@@ -26,8 +26,9 @@ here through `?open=<script>`, where the script sets
   warmth, tint, fade, vignette. Double-click a slider row to reset it.
 - **Details**: structure (local contrast, negative values smooth) and
   sharpening.
-- **Curves**: RGB master plus per-channel curves over a histogram. Click to add
-  a point, drag to move, double-click or right-click to remove.
+- **Curves**: RGB master, luminosity (tone without shifting color), and
+  per-channel curves over a histogram. Click to add a point, drag to move,
+  double-click or right-click to remove.
 - **Lens blur**: radial or linear (tilt-shift) focus region. Drag on the image
   to place the focus point once the blur amount is above zero.
 - **Grain**: amount and size.

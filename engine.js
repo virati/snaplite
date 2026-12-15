@@ -8,6 +8,7 @@
 'use strict';
 
 const IDENTITY = () => [[0, 0], [1, 1]];
+const isIdentity = pts => !pts || (pts.length === 2 && pts[0][0] === 0 && pts[0][1] === 0 && pts[1][0] === 1 && pts[1][1] === 1);
 
 // Filters are a saturation factor plus per-channel curves; vig/grain are added
 // on top of the user's own vignette and grain, scaled by filter strength.
@@ -45,7 +46,7 @@ function defaults() {
     detail: { structure: 0, sharpening: 0 },
     basic: { brightness: 0, contrast: 0, saturation: 0, ambience: 0, highlights: 0, shadows: 0,
              warmth: 0, tint: 0, fade: 0, vignette: 0 },
-    curves: { rgb: IDENTITY(), r: IDENTITY(), g: IDENTITY(), b: IDENTITY() },
+    curves: { rgb: IDENTITY(), lum: IDENTITY(), r: IDENTITY(), g: IDENTITY(), b: IDENTITY() },
     blur: { amount: 0, shape: 'radial', cx: 0.5, cy: 0.5, size: 30, transition: 30, angle: 0 },
     grain: { amount: 0, size: 30 },
     filter: { id: 'none', strength: 100 },
@@ -306,6 +307,12 @@ function process(src, w, h, st, cache, out) {
   const grainK = grainAmt * 0.6;
 
   const [lr, lg, lb] = toneLUTs(st);
+  const lumPts = st.curves && st.curves.lum;
+  let lum = null;
+  if (!isIdentity(lumPts)) {
+    lum = curveLUT(lumPts);
+    for (let i = 0; i < 256; i++) lum[i] *= 255;
+  }
   const s = b.saturation / 100;
   const sat = Math.max(0, (1 + s) * (1 + 0.3 * amb));
   const filt = fk > 0;
@@ -335,6 +342,25 @@ function process(src, w, h, st, cache, out) {
       }
 
       r = lr[(r + 0.5) | 0]; g = lg[(g + 0.5) | 0]; bl = lb[(bl + 0.5) | 0];
+
+      if (lum) {
+        // Luminosity blend (SetLum + ClipColor): shift luma to the curve's target
+        // and pull out-of-gamut channels back toward it, preserving hue and luma.
+        const l = 0.299 * r + 0.587 * g + 0.114 * bl;
+        const lc = l < 0 ? 0 : l > 255 ? 255 : l, li = lc | 0;
+        const lNew = li === 255 ? lum[255] : lum[li] + (lum[li + 1] - lum[li]) * (lc - li);
+        const d = lNew - l;
+        r += d; g += d; bl += d;
+        const mn = r < g ? (r < bl ? r : bl) : (g < bl ? g : bl);
+        const mx = r > g ? (r > bl ? r : bl) : (g > bl ? g : bl);
+        if (mn < 0) {
+          const k = lNew / (lNew - mn);
+          r = lNew + (r - lNew) * k; g = lNew + (g - lNew) * k; bl = lNew + (bl - lNew) * k;
+        } else if (mx > 255) {
+          const k = (255 - lNew) / (mx - lNew);
+          r = lNew + (r - lNew) * k; g = lNew + (g - lNew) * k; bl = lNew + (bl - lNew) * k;
+        }
+      }
 
       if (sat !== 1) {
         const l = 0.299 * r + 0.587 * g + 0.114 * bl;
@@ -373,10 +399,11 @@ function process(src, w, h, st, cache, out) {
 }
 
 function histogram(src) {
-  const hist = { rgb: new Uint32Array(256), r: new Uint32Array(256), g: new Uint32Array(256), b: new Uint32Array(256) };
+  const lum = new Uint32Array(256);
+  const hist = { rgb: lum, lum, r: new Uint32Array(256), g: new Uint32Array(256), b: new Uint32Array(256) };
   for (let i = 0; i < src.length; i += 4) {
     hist.r[src[i]]++; hist.g[src[i + 1]]++; hist.b[src[i + 2]]++;
-    hist.rgb[(0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2] + 0.5) | 0]++;
+    lum[(0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2] + 0.5) | 0]++;
   }
   return hist;
 }

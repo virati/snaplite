@@ -430,7 +430,8 @@ function initCrop() {
 // ---------- curves editor ----------
 
 const curve = $('curve'), cctx = curve.getContext('2d');
-const CHAN_COLOR = { rgb: '#e6e6e6', r: '#ff6b6b', g: '#62d27a', b: '#6aa0ff' };
+const CHANNELS = ['rgb', 'lum', 'r', 'g', 'b'];
+const CHAN_COLOR = { rgb: '#e6e6e6', lum: '#e8b04a', r: '#ff6b6b', g: '#62d27a', b: '#6aa0ff' };
 let chan = 'rgb';
 let dragPoint = -1;
 
@@ -473,7 +474,7 @@ function drawCurve() {
     c.stroke();
     c.globalAlpha = 1;
   };
-  for (const name of ['rgb', 'r', 'g', 'b']) {
+  for (const name of CHANNELS) {
     const pts = state.curves[name];
     const edited = pts.length !== 2 || pts[0][0] !== 0 || pts[0][1] !== 0 || pts[1][0] !== 1 || pts[1][1] !== 1;
     if (name !== chan && edited) stroke(name, 2, 0.35);
@@ -660,7 +661,7 @@ function storeLooks(looks) {
 function applyLook(look) {
   if (!img) return;
   const next = E.defaults();
-  for (const group in next) if (group !== 'geom' && look.state[group]) Object.assign(next[group], look.state[group]);
+  for (const group in next) if (group !== 'geom' && look.state[group]) Object.assign(next[group], JSON.parse(JSON.stringify(look.state[group])));
   next.geom = state.geom;
   applyState(next);
   commit();

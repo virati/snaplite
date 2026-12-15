@@ -71,10 +71,11 @@
       <summary>Curves</summary>
       <div class="body">
         <div class="seg" id="channels">
-          <button data-chan="rgb">RGB</button>
-          <button data-chan="r">R</button>
-          <button data-chan="g">G</button>
-          <button data-chan="b">B</button>
+          <button data-chan="rgb" title="RGB master curve">RGB</button>
+          <button data-chan="lum" title="Luminosity curve">Lum</button>
+          <button data-chan="r" title="Red channel">R</button>
+          <button data-chan="g" title="Green channel">G</button>
+          <button data-chan="b" title="Blue channel">B</button>
           <button id="curve-reset" class="ghost" title="Reset this channel">Reset</button>
         </div>
         <canvas id="curve" width="544" height="544"></canvas>
