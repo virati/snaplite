@@ -157,7 +157,8 @@ function slider(parent, label, group, key, min, max, step = 1) {
     sync();
     if (group === 'blur') {
       frame.classList.toggle('focusable', state.blur.amount > 0);
-      flashOverlay();
+      if (key === 'aspect') syncUI();
+      if (key === 'size' || key === 'transition' || key === 'aspect' || key === 'angle') flashOverlay();
     }
     if (group === 'geom') invalidate(done);
     else schedule();
@@ -190,8 +191,11 @@ function buildControls() {
 
   const blur = $('blur');
   slider(blur, 'Blur', 'blur', 'amount', 0, 100);
+  slider(blur, 'Bokeh', 'blur', 'bokeh', 0, 100);
+  slider(blur, "Cat's eye", 'blur', 'catsEye', 0, 100);
   slider(blur, 'Focus size', 'blur', 'size', 0, 100);
   slider(blur, 'Transition', 'blur', 'transition', 0, 100);
+  const blurAspect = slider(blur, 'Aspect', 'blur', 'aspect', -100, 100);
   const angle = slider(blur, 'Angle', 'blur', 'angle', -90, 90);
 
   const shapes = [...$('shapes').querySelectorAll('button')];
@@ -204,9 +208,20 @@ function buildControls() {
       commit();
     });
   }
+  const apertures = [...$('apertures').querySelectorAll('button')];
+  for (const btn of apertures) {
+    btn.addEventListener('click', () => {
+      state.blur.aperture = btn.dataset.aperture;
+      syncUI();
+      schedule();
+      commit();
+    });
+  }
   binders.push(() => {
     for (const btn of shapes) btn.classList.toggle('on', btn.dataset.shape === state.blur.shape);
-    angle.classList.toggle('off', state.blur.shape !== 'linear');
+    for (const btn of apertures) btn.classList.toggle('on', btn.dataset.aperture === state.blur.aperture);
+    blurAspect.classList.toggle('off', state.blur.shape !== 'radial');
+    angle.classList.toggle('off', state.blur.shape === 'radial' && state.blur.aspect === 0);
     frame.classList.toggle('focusable', state.blur.amount > 0);
   });
   $('sec-blur').addEventListener('toggle', e => { if (e.target.open) flashOverlay(); });
@@ -563,42 +578,95 @@ function initCurves() {
 // ---------- overlay and dragging on the image ----------
 
 let overlayTimer = 0;
-let dragFocus = false;
+let blurDrag = null;   // null | { mode: 'move'|'size'|'transition'|'angle' }
+
+function blurRotDist(b, inner, ex) {
+  if (b.shape === 'linear') return 0.18;
+  return inner * ex > 0.22 ? inner * ex * 0.65 : inner * ex + 0.08;
+}
+
+function blurLocal(nx, ny) {
+  const b = state.blur, S = Math.min(img.pw, img.ph);
+  const px = (nx - b.cx) * img.pw / S, py = (ny - b.cy) * img.ph / S;
+  const ang = (b.angle || 0) * Math.PI / 180, cs = Math.cos(ang), sn = Math.sin(ang);
+  return { px, py, lx: px * cs + py * sn, ly: -px * sn + py * cs };
+}
+
+function blurHandle(nx, ny, r) {
+  const b = state.blur, { inner, outer, ex, ey } = E.blurGeometry(b);
+  const { px, py, lx, ly } = blurLocal(nx, ny);
+  const tol = 13 / Math.min(r.width, r.height);
+  if (Math.hypot(px, py) < tol) return 'move';
+  const canRotate = b.shape === 'linear' || b.aspect !== 0;
+  if (canRotate) {
+    const rd = blurRotDist(b, inner, ex);
+    if (Math.hypot(lx - rd, ly) < tol || (b.shape === 'linear' && Math.hypot(lx + rd, ly) < tol)) return 'angle';
+  }
+  let dIn, dOut;
+  if (b.shape === 'linear') {
+    const ay = Math.abs(ly);
+    dIn = Math.abs(ay - inner);
+    dOut = Math.abs(ay - outer);
+  } else {
+    const d = Math.hypot(lx / ex, ly / ey);
+    const scale = d > 1e-4 ? Math.hypot(lx, ly) / d : 1;
+    dIn = Math.abs(d - inner) * scale;
+    dOut = Math.abs(d - outer) * scale;
+  }
+  if (inner > 0.015 && dIn < tol && dIn <= dOut) return 'size';
+  if (dOut < tol) return 'transition';
+  return 'move';
+}
 
 function drawOverlay() {
   if (!img || !img.src) return;
   if (cropping) return drawCropOverlay();
   const { pw: w, ph: h } = img, b = state.blur, S = Math.min(w, h);
-  const { inner, outer } = E.blurGeometry(b);
+  const { inner, outer, ex, ey } = E.blurGeometry(b);
   const lw = Math.max(1.5, Math.max(w, h) / 500);
+  const canRotate = b.shape === 'linear' || b.aspect !== 0;
+  const rd = canRotate ? blurRotDist(b, inner, ex) * S : 0;
   octx.setTransform(1, 0, 0, 1, 0, 0);
   octx.clearRect(0, 0, w, h);
   octx.translate(b.cx * w, b.cy * h);
+  octx.rotate((b.angle || 0) * Math.PI / 180);
   const shape = (rad, dash) => {
     octx.setLineDash(dash ? [lw * 4, lw * 4] : []);
     octx.beginPath();
-    if (b.shape === 'radial') octx.arc(0, 0, rad * S, 0, Math.PI * 2);
+    if (b.shape === 'radial') octx.ellipse(0, 0, rad * S * ex, rad * S * ey, 0, 0, Math.PI * 2);
     else for (const s of [-1, 1]) { octx.moveTo(-w - h, s * rad * S); octx.lineTo(w + h, s * rad * S); }
     octx.stroke();
   };
-  if (b.shape === 'linear') octx.rotate(b.angle * Math.PI / 180);
   for (const [color, width] of [['#0008', lw * 2.5], ['#fff', lw]]) {
     octx.strokeStyle = octx.fillStyle = color;
     octx.lineWidth = width;
-    shape(inner, false);
+    if (inner > 0) shape(inner, false);
     shape(outer, true);
+    if (canRotate) {
+      octx.setLineDash([]);
+      octx.beginPath();
+      if (b.shape === 'linear') { octx.moveTo(-rd, 0); octx.lineTo(rd, 0); }
+      else { octx.moveTo(0, 0); octx.lineTo(rd, 0); }
+      octx.stroke();
+      const pts = b.shape === 'linear' ? [-rd, rd] : [rd];
+      for (const rx of pts) {
+        octx.beginPath();
+        octx.arc(rx, 0, lw * 3.2, 0, Math.PI * 2);
+        octx.stroke();
+      }
+    }
     octx.beginPath();
     octx.arc(0, 0, width * 2, 0, Math.PI * 2);
     octx.fill();
   }
 }
 
-function flashOverlay() {
+function flashOverlay(hold) {
   if (!img || cropping) return;
   drawOverlay();
   overlay.classList.add('on');
   clearTimeout(overlayTimer);
-  if (!dragFocus) overlayTimer = setTimeout(() => overlay.classList.remove('on'), 1200);
+  if (!blurDrag && !hold) overlayTimer = setTimeout(() => overlay.classList.remove('on'), 1200);
 }
 
 function initImageDrag() {
@@ -606,8 +674,25 @@ function initImageDrag() {
     const r = view.getBoundingClientRect();
     return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1), r];
   };
-  const focus = e => {
-    [state.blur.cx, state.blur.cy] = pos(e);
+  const applyBlurDrag = (nx, ny) => {
+    const b = state.blur;
+    if (blurDrag.mode === 'move') {
+      b.cx = nx; b.cy = ny;
+    } else {
+      const { px, py, lx, ly } = blurLocal(nx, ny);
+      const { inner, ex, ey } = E.blurGeometry(b);
+      if (blurDrag.mode === 'angle') {
+        let a = Math.atan2(py, px) * 180 / Math.PI;
+        while (a > 90) a -= 180;
+        while (a < -90) a += 180;
+        b.angle = Math.round(a);
+      } else {
+        const d = b.shape === 'linear' ? Math.abs(ly) : Math.hypot(lx / ex, ly / ey);
+        if (blurDrag.mode === 'size') b.size = Math.round(clamp(d / 0.6 * 100, 0, 100));
+        else b.transition = Math.round(clamp((d - inner - 0.02) / 0.6 * 100, 0, 100));
+      }
+      syncUI();
+    }
     flashOverlay();
     schedule();
   };
@@ -619,22 +704,40 @@ function initImageDrag() {
       cropDrag = { handle, start: state.geom.crop, nx, ny };
       view.setPointerCapture(e.pointerId);
     } else if (state.blur.amount > 0) {
-      dragFocus = true;
+      const [nx, ny, r] = pos(e);
+      blurDrag = { mode: blurHandle(nx, ny, r) };
+      view.style.cursor = 'grabbing';
       view.setPointerCapture(e.pointerId);
-      focus(e);
+      applyBlurDrag(nx, ny);
     }
   });
   view.addEventListener('pointermove', e => {
     if (cropDrag) dragCrop(...pos(e));
-    else if (dragFocus) focus(e);
+    else if (blurDrag) applyBlurDrag(...pos(e));
+    else if (!cropping && state.blur.amount > 0 && img) {
+      const [nx, ny, r] = pos(e);
+      const h = blurHandle(nx, ny, r);
+      view.style.cursor = h === 'move' ? '' : 'grab';
+      if ($('sec-blur').open) flashOverlay(true);
+    }
+  });
+  view.addEventListener('pointerleave', () => {
+    if (!blurDrag) {
+      view.style.cursor = '';
+      if (!cropping && $('sec-blur').open) {
+        clearTimeout(overlayTimer);
+        overlayTimer = setTimeout(() => overlay.classList.remove('on'), 500);
+      }
+    }
   });
   const end = () => {
     if (cropDrag) {
       remapFocus(cropDrag.start, state.geom.crop);
       cropDrag = null;
       commit();
-    } else if (dragFocus) {
-      dragFocus = false;
+    } else if (blurDrag) {
+      blurDrag = null;
+      view.style.cursor = '';
       flashOverlay();
       commit();
     }

@@ -47,7 +47,7 @@ function defaults() {
     basic: { brightness: 0, contrast: 0, saturation: 0, ambience: 0, highlights: 0, shadows: 0,
              warmth: 0, tint: 0, fade: 0, vignette: 0 },
     curves: { rgb: IDENTITY(), lum: IDENTITY(), r: IDENTITY(), g: IDENTITY(), b: IDENTITY() },
-    blur: { amount: 0, shape: 'radial', cx: 0.5, cy: 0.5, size: 30, transition: 30, angle: 0 },
+    blur: { amount: 0, shape: 'radial', aperture: 'circle', cx: 0.5, cy: 0.5, size: 30, transition: 30, aspect: 0, angle: 0, bokeh: 30, catsEye: 0 },
     grain: { amount: 0, size: 30 },
     filter: { id: 'none', strength: 100 },
   };
@@ -157,41 +157,311 @@ function boxBlur(a, tmp, w, h, r, passes) {
   for (let i = 0; i < passes; i++) { boxH(a, tmp, w, h, r); boxV(tmp, a, w, h, r); }
 }
 
-// Focus region radii, in units of the image's shorter side.
-function blurGeometry(b) {
-  const inner = b.size / 100 * 0.6;
-  return { inner, outer: inner + 0.02 + b.transition / 100 * 0.6 };
+// Linear-light LUTs for optical bokeh (gamma 2.2). Using sqrt before the output
+// LUT gives sub-LSB precision near black so every 0..255 value round-trips cleanly.
+const SRGB_TO_LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) SRGB_TO_LIN[i] = Math.pow(i / 255, 2.2);
+const SQRT_TO_SRGB = new Uint8Array(4096);
+for (let i = 0; i < 4096; i++) SQRT_TO_SRGB[i] = Math.round(Math.pow(i / 4095, 2 / 2.2) * 255);
+const linToSrgb = v => (v <= 0 ? 0 : v >= 1 ? 255 : SQRT_TO_SRGB[(Math.sqrt(v) * 4095 + 0.5) | 0]);
+
+const BOKEH_KERNELS = Object.create(null);
+
+function bokehKernel(aperture, rings) {
+  const key = aperture + ':' + rings;
+  if (BOKEH_KERNELS[key]) return BOKEH_KERNELS[key];
+  const xs = [0], ys = [0], r2s = [0], ws = [aperture === 'ring' ? 0.18 : 1];
+  if (aperture === 'hex' || aperture === 'oct') {
+    const sides = aperture === 'hex' ? 6 : 8;
+    // Match the unit circle's area so switching aperture keeps perceived blur constant.
+    const areaScale = aperture === 'hex' ? 1.0996 : 1.0539;
+    const rot = aperture === 'oct' ? Math.PI / 8 : 0;
+    const vx = [], vy = [];
+    for (let s = 0; s < sides; s++) {
+      const a = rot + s * 2 * Math.PI / sides;
+      vx.push(Math.cos(a) * areaScale);
+      vy.push(Math.sin(a) * areaScale);
+    }
+    const invA2 = 1 / (areaScale * areaScale);
+    for (let j = 1; j <= rings; j++) {
+      const rho = j / rings;
+      for (let s = 0; s < sides; s++) {
+        const s1 = (s + 1) % sides;
+        for (let m = 0; m < j; m++) {
+          const t = m / j;
+          const kx = rho * (vx[s] + (vx[s1] - vx[s]) * t);
+          const ky = rho * (vy[s] + (vy[s1] - vy[s]) * t);
+          xs.push(kx); ys.push(ky); r2s.push((kx * kx + ky * ky) * invA2); ws.push(1);
+        }
+      }
+    }
+  } else {
+    for (let j = 1; j <= rings; j++) {
+      const rho = j / rings, cnt = 6 * j, off = (j & 1) * (Math.PI / cnt);
+      const w = aperture === 'soft' ? Math.pow(1 - rho * rho * 0.88, 1.5)
+              : aperture === 'ring' ? 0.18 + 1.8 * Math.pow(rho, 4) : 1;
+      for (let k = 0; k < cnt; k++) {
+        const a = off + k * 2 * Math.PI / cnt;
+        const kx = rho * Math.cos(a), ky = rho * Math.sin(a);
+        xs.push(kx); ys.push(ky); r2s.push(kx * kx + ky * ky); ws.push(w);
+      }
+    }
+  }
+  return (BOKEH_KERNELS[key] = {
+    x: new Float32Array(xs), y: new Float32Array(ys),
+    r2: new Float32Array(r2s), w: new Float32Array(ws),
+    n: xs.length, rings,
+  });
 }
 
-function lensBlur(src, w, h, b, out) {
+// HDR linear mipmap pyramid for stipple-free optical bokeh at arbitrary radii.
+function buildBokehMips(src, w, h, bokeh) {
+  const n = w * h, m0 = new Float32Array(n * 3);
+  const boost = bokeh / 100 * 16, thresh = 0.87, invSpan = 1 / (1 - thresh);
+  for (let p = 0, si = 0, di = 0; p < n; p++, si += 4, di += 3) {
+    const r = src[si], g = src[si + 1], bl = src[si + 2];
+    let lr = SRGB_TO_LIN[r], lg = SRGB_TO_LIN[g], lb = SRGB_TO_LIN[bl];
+    if (boost > 0) {
+      const mx = r > g ? (r > bl ? r : bl) : (g > bl ? g : bl);
+      const peak = (0.35 * (0.299 * r + 0.587 * g + 0.114 * bl) + 0.65 * mx) / 255;
+      if (peak > thresh) {
+        const t = (peak - thresh) * invSpan;
+        const gain = 1 + boost * t * t;
+        lr *= gain; lg *= gain; lb *= gain;
+      }
+    }
+    m0[di] = lr; m0[di + 1] = lg; m0[di + 2] = lb;
+  }
+  const mips = [{ data: m0, w, h, scale: 1 }];
+  let prev = m0, pw = w, ph = h;
+  for (let lvl = 1; lvl <= 6 && (pw > 16 || ph > 16); lvl++) {
+    const mw = (pw + 1) >> 1, mh = (ph + 1) >> 1;
+    const cur = new Float32Array(mw * mh * 3);
+    for (let y = 0; y < mh; y++) {
+      const y0 = y << 1, y1 = y0 + 1 < ph ? y0 + 1 : y0;
+      const r0 = y0 * pw, r1 = y1 * pw, dstRow = y * mw;
+      for (let x = 0; x < mw; x++) {
+        const x0 = x << 1, x1 = x0 + 1 < pw ? x0 + 1 : x0;
+        const i00 = (r0 + x0) * 3, i10 = (r0 + x1) * 3, i01 = (r1 + x0) * 3, i11 = (r1 + x1) * 3;
+        const di = (dstRow + x) * 3;
+        cur[di]     = (prev[i00]     + prev[i10]     + prev[i01]     + prev[i11])     * 0.25;
+        cur[di + 1] = (prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1]) * 0.25;
+        cur[di + 2] = (prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2]) * 0.25;
+      }
+    }
+    mips.push({ data: cur, w: mw, h: mh, scale: 1 << lvl });
+    prev = cur; pw = mw; ph = mh;
+  }
+  return mips;
+}
+
+// Focus region radii (in units of the image's shorter side) and radial ellipse
+// axes (ex, ey), preserving area across aspect changes.
+function blurGeometry(b) {
+  const inner = b.size / 100 * 0.6;
+  const ex = b.shape === 'radial' ? Math.pow(2.5, (b.aspect || 0) / 200) : 1;
+  return { inner, outer: inner + 0.02 + b.transition / 100 * 0.6, ex, ey: 1 / ex };
+}
+
+function bokehGather(mips, w, h, ds, kern, b, maxRad, skipAbove, catsScale) {
+  const gw = Math.max(1, Math.ceil(w / ds)), gh = Math.max(1, Math.ceil(h / ds));
+  const buf = new Float32Array(gw * gh * 3);
+  const { inner, outer, ex, ey } = blurGeometry(b);
+  const invSpan = 1 / (outer - inner), invEx = 1 / ex, invEy = 1 / ey;
+  const S = Math.min(w, h), invS = 1 / S;
+  const cxPx = b.cx * w, cyPx = b.cy * h;
+  const ang = (b.angle || 0) * Math.PI / 180, sn = Math.sin(ang), cs = Math.cos(ang);
+  const radial = b.shape === 'radial';
+  const maxLvl = mips.length - 1;
+  const kxA = kern.x, kyA = kern.y, kr2A = kern.r2, kwA = kern.w, kn = kern.n, rings = kern.rings;
+  const halfW = w * 0.5, halfH = h * 0.5, invHalfDiag = 1 / Math.hypot(halfW, halfH);
+  // Base mip used to fill skipped pixels so bilinear upsampling never reads black.
+  const baseLvl = Math.min(maxLvl, ds <= 1 ? 0 : Math.floor(Math.log2(ds)));
+  const bm = mips[baseLvl], bmData = bm.data, bmW = bm.w, bmW1 = bmW - 1, bmH1 = bm.h - 1, bmInvS = 1 / bm.scale;
+
+  for (let gy = 0; gy < gh; gy++) {
+    const fy = Math.min(h - 0.5, (gy + 0.5) * ds);
+    const py = (fy - cyPx) * invS;
+    const ny = (fy - halfH) * invHalfDiag * catsScale;
+    const dstRow = gy * gw;
+    for (let gx = 0; gx < gw; gx++) {
+      const fx = Math.min(w - 0.5, (gx + 0.5) * ds);
+      const px = (fx - cxPx) * invS;
+      let d;
+      if (radial) {
+        const lx = (px * cs + py * sn) * invEx;
+        const ly = (-px * sn + py * cs) * invEy;
+        d = Math.sqrt(lx * lx + ly * ly);
+      } else {
+        d = Math.abs(py * cs - px * sn);
+      }
+      const u = clamp01((d - inner) * invSpan);
+      const tP = u * u * (3 - 2 * u);
+      const rP = tP * maxRad;
+      const di = (dstRow + gx) * 3;
+
+      if (rP <= 0.01 || (skipAbove > 0 && rP > skipAbove)) {
+        let bx = fx * bmInvS - 0.5, by = fy * bmInvS - 0.5;
+        if (bx < 0) bx = 0; else if (bx > bmW1) bx = bmW1;
+        if (by < 0) by = 0; else if (by > bmH1) by = bmH1;
+        const bi = ((by + 0.5 | 0) * bmW + (bx + 0.5 | 0)) * 3;
+        buf[di] = bmData[bi]; buf[di + 1] = bmData[bi + 1]; buf[di + 2] = bmData[bi + 2];
+        continue;
+      }
+
+      // Pick the mip level whose texel size matches the tap spacing so tiny
+      // point lights (stars/speculars) integrate smoothly with zero stippling.
+      const dr = rP / rings;
+      const lvl = dr <= 1.35 ? 0 : Math.min(maxLvl, Math.floor(Math.log2(dr / 0.72)));
+      const mip = mips[lvl], mData = mip.data, mw = mip.w, mw1 = mw - 1, mh1 = mip.h - 1, invScale = 1 / mip.scale;
+
+      const nx = (fx - halfW) * invHalfDiag * catsScale;
+      const lim = catsScale > 0 ? 1 - (nx * nx + ny * ny) : 2;
+
+      let ar = 0, ag = 0, ab = 0, wSum = 0;
+      for (let k = 0; k < kn; k++) {
+        const kx = kxA[k], ky = kyA[k];
+        let wt = kwA[k];
+        if (catsScale > 0) {
+          const dot = kx * nx + ky * ny;
+          const margin = lim - kr2A[k] - (dot < 0 ? -dot : dot) * 2;
+          if (margin <= 0) continue;
+          if (margin < 0.14) wt *= margin / 0.14;
+        }
+        const sx = fx + kx * rP, sy = fy + ky * rP;
+
+        let mx = sx * invScale - 0.5, my = sy * invScale - 0.5;
+        if (mx < 0) mx = 0; else if (mx > mw1) mx = mw1;
+        if (my < 0) my = 0; else if (my > mh1) my = mh1;
+        const x0 = mx | 0, y0 = my | 0;
+        const x1 = x0 < mw1 ? x0 + 1 : mw1, y1 = y0 < mh1 ? y0 + 1 : mh1;
+        const tx = mx - x0, ty = my - y0;
+        const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+        const i00 = (y0 * mw + x0) * 3, i10 = (y0 * mw + x1) * 3;
+        const i01 = (y1 * mw + x0) * 3, i11 = (y1 * mw + x1) * 3;
+
+        ar += (mData[i00]     * w00 + mData[i10]     * w10 + mData[i01]     * w01 + mData[i11]     * w11) * wt;
+        ag += (mData[i00 + 1] * w00 + mData[i10 + 1] * w10 + mData[i01 + 1] * w01 + mData[i11 + 1] * w11) * wt;
+        ab += (mData[i00 + 2] * w00 + mData[i10 + 2] * w10 + mData[i01 + 2] * w01 + mData[i11 + 2] * w11) * wt;
+        wSum += wt;
+      }
+      const invW = 1 / wSum;
+      buf[di] = ar * invW; buf[di + 1] = ag * invW; buf[di + 2] = ab * invW;
+    }
+  }
+  return { data: buf, w: gw, h: gh, ds };
+}
+
+function lensBlur(src, w, h, b, cache, out) {
   const n = w * h;
   if (!out || out.length !== n * 4) out = new Uint8ClampedArray(n * 4);
-  const rad = Math.max(1, Math.round(b.amount / 100 * 0.02 * Math.max(w, h)));
-  const { inner, outer } = blurGeometry(b);
-  const S = Math.min(w, h), ang = b.angle * Math.PI / 180, sn = Math.sin(ang), cs = Math.cos(ang);
+  const bokeh = b.bokeh == null ? 30 : b.bokeh;
+  const aperture = b.aperture || 'circle';
+  const catsScale = (b.catsEye || 0) / 100 * 0.62;
+  const maxRad = b.amount / 100 * 0.032 * Math.max(w, h);
+  if (maxRad < 0.25) { out.set(src); return out; }
+
+  // Cache the HDR linear mipmap pyramid so dragging focus/size/aperture stays interactive.
+  const mipKey = w + 'x' + h + ':' + bokeh;
+  let mips;
+  if (!cache || cache.bokehMipKey !== mipKey) {
+    mips = buildBokehMips(src, w, h, bokeh);
+    if (cache) { cache.bokehMips = mips; cache.bokehMipKey = mipKey; }
+  } else {
+    mips = cache.bokehMips;
+  }
+
+  const { inner, outer, ex, ey } = blurGeometry(b);
+  const invSpan = 1 / (outer - inner), invEx = 1 / ex, invEy = 1 / ey;
+  const S = Math.min(w, h), invS = 1 / S;
+  const cxPx = b.cx * w, cyPx = b.cy * h;
+  const ang = (b.angle || 0) * Math.PI / 180, sn = Math.sin(ang), cs = Math.cos(ang);
   const radial = b.shape === 'radial';
-  const mask = new Uint8Array(n);
-  for (let y = 0, p = 0; y < h; y++) {
-    const py = (y + 0.5 - b.cy * h) / S;
-    for (let x = 0; x < w; x++, p++) {
-      const px = (x + 0.5 - b.cx * w) / S;
-      const d = radial ? Math.sqrt(px * px + py * py) : Math.abs(py * cs - px * sn);
-      const t = clamp01((d - inner) / (outer - inner));
-      mask[p] = t * t * (3 - 2 * t) * 255;
+
+  const dsC = n <= 200000 ? 1 : maxRad <= 14 ? 2 : Math.min(8, Math.max(2, Math.round(maxRad / 8.5)));
+  const ringsC = maxRad <= 8 ? 3 : aperture === 'ring' ? 5 : 4;
+  const coarse = bokehGather(mips, w, h, dsC, bokehKernel(aperture, ringsC), b, maxRad, 0, catsScale);
+
+  // When coarse is below half-res, run a fast half-res fine tier only across the
+  // narrow near-focus transition strip so small radii stay razor smooth.
+  const twoTier = dsC > 2;
+  const rSplit = dsC * 3.2, rMid = rSplit * 0.5;
+  const fine = twoTier ? bokehGather(mips, w, h, 2, bokehKernel(aperture, 3), b, maxRad, rSplit * 1.15, catsScale) : null;
+
+  const cData = coarse.data, cW = coarse.w, cW1 = cW - 1, cH1 = coarse.h - 1, cInv = 1 / dsC;
+  const fData = fine ? fine.data : null, fW = fine ? fine.w : 0, fW1 = fW - 1, fH1 = fine ? fine.h - 1 : 0;
+  const nearBlend = twoTier ? 2.5 : dsC * 1.25;
+
+  for (let y = 0, i = 0; y < h; y++) {
+    const fy = y + 0.5, py = (fy - cyPx) * invS;
+    let cy = fy * cInv - 0.5;
+    if (cy < 0) cy = 0; else if (cy > cH1) cy = cH1;
+    const cy0 = cy | 0, cy1 = cy0 < cH1 ? cy0 + 1 : cH1, cty = cy - cy0;
+    let fy2 = fy * 0.5 - 0.5;
+    if (twoTier) { if (fy2 < 0) fy2 = 0; else if (fy2 > fH1) fy2 = fH1; }
+    const fy0 = fy2 | 0, fy1 = fy0 < fH1 ? fy0 + 1 : fH1, fty = fy2 - fy0;
+
+    for (let x = 0; x < w; x++, i += 4) {
+      const fx = x + 0.5, px = (fx - cxPx) * invS;
+      let d;
+      if (radial) {
+        const lx = (px * cs + py * sn) * invEx, ly = (-px * sn + py * cs) * invEy;
+        d = Math.sqrt(lx * lx + ly * ly);
+      } else {
+        d = Math.abs(py * cs - px * sn);
+      }
+      const u = clamp01((d - inner) * invSpan);
+      const t = u * u * (3 - 2 * u);
+      const rP = t * maxRad;
+
+      if (rP <= 0.01) {
+        out[i] = src[i]; out[i + 1] = src[i + 1]; out[i + 2] = src[i + 2]; out[i + 3] = src[i + 3];
+        continue;
+      }
+
+      let lr, lg, lb;
+      if (twoTier && rP < rSplit) {
+        let fx2 = fx * 0.5 - 0.5;
+        if (fx2 < 0) fx2 = 0; else if (fx2 > fW1) fx2 = fW1;
+        const fx0 = fx2 | 0, fx1 = fx0 < fW1 ? fx0 + 1 : fW1, ftx = fx2 - fx0;
+        const fw00 = (1 - ftx) * (1 - fty), fw10 = ftx * (1 - fty), fw01 = (1 - ftx) * fty, fw11 = ftx * fty;
+        const fi00 = (fy0 * fW + fx0) * 3, fi10 = (fy0 * fW + fx1) * 3, fi01 = (fy1 * fW + fx0) * 3, fi11 = (fy1 * fW + fx1) * 3;
+        lr = fData[fi00]     * fw00 + fData[fi10]     * fw10 + fData[fi01]     * fw01 + fData[fi11]     * fw11;
+        lg = fData[fi00 + 1] * fw00 + fData[fi10 + 1] * fw10 + fData[fi01 + 1] * fw01 + fData[fi11 + 1] * fw11;
+        lb = fData[fi00 + 2] * fw00 + fData[fi10 + 2] * fw10 + fData[fi01 + 2] * fw01 + fData[fi11 + 2] * fw11;
+
+        if (rP > rMid) {
+          let cx = fx * cInv - 0.5;
+          if (cx < 0) cx = 0; else if (cx > cW1) cx = cW1;
+          const cx0 = cx | 0, cx1 = cx0 < cW1 ? cx0 + 1 : cW1, ctx = cx - cx0;
+          const cw00 = (1 - ctx) * (1 - cty), cw10 = ctx * (1 - cty), cw01 = (1 - ctx) * cty, cw11 = ctx * cty;
+          const ci00 = (cy0 * cW + cx0) * 3, ci10 = (cy0 * cW + cx1) * 3, ci01 = (cy1 * cW + cx0) * 3, ci11 = (cy1 * cW + cx1) * 3;
+          const cr = cData[ci00]     * cw00 + cData[ci10]     * cw10 + cData[ci01]     * cw01 + cData[ci11]     * cw11;
+          const cg = cData[ci00 + 1] * cw00 + cData[ci10 + 1] * cw10 + cData[ci01 + 1] * cw01 + cData[ci11 + 1] * cw11;
+          const cb = cData[ci00 + 2] * cw00 + cData[ci10 + 2] * cw10 + cData[ci01 + 2] * cw01 + cData[ci11 + 2] * cw11;
+          const m = (rP - rMid) / (rSplit - rMid), ms = m * m * (3 - 2 * m);
+          lr += (cr - lr) * ms; lg += (cg - lg) * ms; lb += (cb - lb) * ms;
+        }
+      } else {
+        let cx = fx * cInv - 0.5;
+        if (cx < 0) cx = 0; else if (cx > cW1) cx = cW1;
+        const cx0 = cx | 0, cx1 = cx0 < cW1 ? cx0 + 1 : cW1, ctx = cx - cx0;
+        const cw00 = (1 - ctx) * (1 - cty), cw10 = ctx * (1 - cty), cw01 = (1 - ctx) * cty, cw11 = ctx * cty;
+        const ci00 = (cy0 * cW + cx0) * 3, ci10 = (cy0 * cW + cx1) * 3, ci01 = (cy1 * cW + cx0) * 3, ci11 = (cy1 * cW + cx1) * 3;
+        lr = cData[ci00]     * cw00 + cData[ci10]     * cw10 + cData[ci01]     * cw01 + cData[ci11]     * cw11;
+        lg = cData[ci00 + 1] * cw00 + cData[ci10 + 1] * cw10 + cData[ci01 + 1] * cw01 + cData[ci11 + 1] * cw11;
+        lb = cData[ci00 + 2] * cw00 + cData[ci10 + 2] * cw10 + cData[ci01 + 2] * cw01 + cData[ci11 + 2] * cw11;
+      }
+
+      if (rP < nearBlend) {
+        const a = rP / nearBlend, as = a * a * (3 - 2 * a);
+        const sr = SRGB_TO_LIN[src[i]], sg = SRGB_TO_LIN[src[i + 1]], sb = SRGB_TO_LIN[src[i + 2]];
+        lr = sr + (lr - sr) * as; lg = sg + (lg - sg) * as; lb = sb + (lb - sb) * as;
+      }
+
+      out[i] = linToSrgb(lr); out[i + 1] = linToSrgb(lg); out[i + 2] = linToSrgb(lb); out[i + 3] = src[i + 3];
     }
   }
-  // Blurring squared values (roughly linear light) lets highlights bloom the
-  // way they do through a real lens.
-  const a = new Uint16Array(n), tmp = new Uint16Array(n);
-  for (let c = 0; c < 3; c++) {
-    for (let p = 0, i = c; p < n; p++, i += 4) a[p] = src[i] * src[i];
-    boxBlur(a, tmp, w, h, rad, 3);
-    for (let p = 0, i = c; p < n; p++, i += 4) {
-      const m = mask[p], s = src[i];
-      out[i] = m === 0 ? s : s + (Math.sqrt(a[p]) - s) * m / 255;
-    }
-  }
-  for (let i = 3; i < n * 4; i += 4) out[i] = src[i];
   return out;
 }
 
@@ -280,7 +550,7 @@ function process(src, w, h, st, cache, out) {
   let base = src;
   if (st.blur.amount > 0) {
     const key = JSON.stringify(st.blur);
-    if (cache.blurKey !== key) { cache.blurBuf = lensBlur(src, w, h, st.blur, cache.blurBuf); cache.blurKey = key; }
+    if (cache.blurKey !== key) { cache.blurBuf = lensBlur(src, w, h, st.blur, cache, cache.blurBuf); cache.blurKey = key; }
     base = cache.blurBuf;
   }
 

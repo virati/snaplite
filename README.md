@@ -29,8 +29,11 @@ here through `?open=<script>`, where the script sets
 - **Curves**: RGB master, luminosity (tone without shifting color), and
   per-channel curves over a histogram. Click to add a point, drag to move,
   double-click or right-click to remove.
-- **Lens blur**: radial or linear (tilt-shift) focus region. Drag on the image
-  to place the focus point once the blur amount is above zero.
+- **Lens blur**: variable-radius optical bokeh with radial/elliptical or
+  linear (tilt-shift) focus, five aperture shapes (circle, soft, hexagon,
+  octagon, vintage ring), specular highlight bokeh bloom, and cat's-eye optical
+  vignetting. Drag directly on the image to place focus, resize the focus or
+  transition rings, or rotate.
 - **Grain**: amount and size.
 - **Filters**: nostalgia presets with a strength slider. Each one also adds a
   little of its own vignette and grain.
